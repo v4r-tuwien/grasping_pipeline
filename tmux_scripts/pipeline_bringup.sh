@@ -15,6 +15,7 @@ tmux new-window -t $SESSION:1
 tmux select-window -t $SESSION:0
 tmux split-window -h
 tmux split-window -h
+tmux split-window -v
 
 tmux select-pane -t 0
 tmux send-keys "ros2 launch grasping_pipeline grasping_pipeline_statemachine.launch.py"
@@ -25,11 +26,16 @@ tmux send-keys "ros2 launch grasping_pipeline grasping_pipeline_server.launch.py
 tmux select-pane -t 2
 tmux send-keys "ros2 run grasping_pipeline userinput_publisher"
 
+tmux select-pane -t 3
+tmux send-keys "cd /home/dev/ros2_ws/src/grasping_pipeline" C-m
+tmux send-keys "rviz2 -d rviz/gp.rviz"
+
 tmux select-window -t $SESSION:1
-## TODO fix this ip/name lookup
-tmux send-keys "ssh v4r@10.0.0.143" C-m
+tmux send-keys "ssh v4r@hsrb.local" C-m
 tmux send-keys "docker exec -it docker.humble.robot.service /ros_entrypoint.sh /bin/bash" C-m
-tmux send-keys "ros2 launch hsrb_moveit_config hsrb_demo.launch.py"
+# tmux send-keys "ros2 launch hsrb_moveit_config hsrb_demo.launch.py"
+tmux send-keys "ros2 launch hsrb_moveit_config hsrb_demo.launch.py" 
+
 
 tmux rename-window 'grasping'
 tmux select-window -t $SESSION:0
