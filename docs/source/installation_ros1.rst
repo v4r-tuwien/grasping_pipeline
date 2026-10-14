@@ -1,3 +1,5 @@
+:orphan:
+
 .. _installation-ros1:
 
 Installation for ros1

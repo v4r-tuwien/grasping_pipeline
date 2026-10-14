@@ -1,7 +1,7 @@
 import yasmin
 import yasmin_ros
 from yasmin_ros.basic_outcomes import ABORT, SUCCEED
-from grasping_pipeline.robot_control import GoToNeutral, OpenGripper, GoToWaypoint, GoToAndLookAtPlacementArea, GoBack, GoToNeutralMoveIt
+from grasping_pipeline.robot_control import GoToNeutral, OpenGripper, GoToWaypoint, GoToAndLookAtPlacementArea, GoBack
 from grasping_pipeline.find_table_planes import FindTablePlanes
 from grasping_pipeline.collision_environment import CollisionEnvironment
 from grasping_pipeline_msgs.action import ExecuteGrasp, Place
@@ -48,7 +48,7 @@ def get_robot_setup_sm(setup_waypoint, node):
             "GO_TO_NEUTRAL",
             GoToNeutral(node), 
             transitions={
-                "aborted": "GO_TO_NEUTRAL",
+                "aborted": "setup_failed",
                 "succeeded" : "GO_TO_TABLE",
             },
     )
@@ -56,7 +56,7 @@ def get_robot_setup_sm(setup_waypoint, node):
        "GO_TO_TABLE",
        setup_waypoint, 
        transitions={
-           "aborted": "GO_TO_TABLE",
+           "aborted": "setup_failed",
            "succeeded" : "OPEN_GRIPPER",
        },
     )
@@ -65,7 +65,7 @@ def get_robot_setup_sm(setup_waypoint, node):
         "OPEN_GRIPPER",
         OpenGripper(node), 
         transitions={
-            "aborted": "GO_TO_NEUTRAL",
+            "aborted": "setup_failed",
             "succeeded" : "setup_succeeded",
         },
     )

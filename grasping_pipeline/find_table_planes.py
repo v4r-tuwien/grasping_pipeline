@@ -14,7 +14,7 @@ from v4r_util.conversions import bounding_box_to_bounding_box_stamped
 from v4r_util.bb import align_bounding_box_rotation, ros_bb_to_o3d_bb, o3d_bb_to_ros_bb
 from typing import Any
 from rclpy.qos import qos_profile_sensor_data
-
+from rclpy.node import Node
 
 class FindTablePlanes(yasmin.State):
     '''
@@ -28,7 +28,7 @@ class FindTablePlanes(yasmin.State):
         The plane equations of the detected planes.
     '''
 
-    def __init__(self, node, enlarge_table_bb_to_floor=True):
+    def __init__(self, node: Node, enlarge_table_bb_to_floor=True):
         '''
         Initializes the FindTablePlanes state. Creates a TablePlaneExtractor service client.
         
@@ -42,7 +42,7 @@ class FindTablePlanes(yasmin.State):
             the floor.
         '''
         self.node = node
-        super().__init__(['succeeded'])
+        super().__init__(['succeeded']) #? why does this only have succeeded and no failed ??
         if not self.node.has_parameter('point_cloud_topic'):
             self.node.declare_parameter('point_cloud_topic', '/head_rgbd_sensor/depth_registered/rectified_points')
         if not self.node.has_parameter('grasping_pipeline.dataset'):
@@ -92,29 +92,34 @@ class FindTablePlanes(yasmin.State):
         'succeeded': The state succeeded.
         '''
         self.node.get_logger().info('Executing state FIND_TABLE_PLANES. Waiting for point cloud.')
-        # subscribe only when executing to save bw
+       
+        # # subscribe only when executing to save bw
+        # rcb_group = ReentrantCallbackGroup()
         # self.point_cloud_subscription = self.node.create_subscription(
-        #             PointCloud2,
-        #             self.topic,
-        #             self._point_cloud_callback,
-        #             qos_profile_sensor_data
-        #         )
+        #     PointCloud2,
+        #     self.topic,
+        #     self._point_cloud_callback,
+        #     qos_profile_sensor_data,
+        #     callback_group=rcb_group
+        # )
+        # start_time = time.time()
+        # while self.point_cloud is None:
+        #     if time.time() - start_time > 30: # seconds
+        #         self.node.get_logger().error('Timeout waiting for point cloud')
+        #         return 'succeeded' # ! this should be a fail
+
+        # if self.point_cloud is None:
+        #     self.node.get_logger().error('Timeout waiting for point cloud')
+        #     return 'succeeded' # ! this should be a fail
         
         # Wait for point cloud with timeout
         timeout_count = 0
-        success, self.point_cloud = wait_for_message(PointCloud2, self.node, self.topic, time_to_wait=60.0, qos_profile = qos_profile_sensor_data)
+        success, self.point_cloud = wait_for_message(PointCloud2, self.node, self.topic, time_to_wait=20.0, qos_profile = qos_profile_sensor_data)
         if not success:
             self.node.get_logger().error('Timeout waiting for point cloud')
-            return 'succeeded'
+            return 'succeeded' #! why does this return succeeded
         
-        # while self.point_cloud is None and timeout_count < 600:  # 60 seconds at 10Hz
-        #     rclpy.spin_once(self.node, timeout_sec=0.1)
-        #     timeout_count += 1
-        
-        # if self.point_cloud is None:
-        #     self.node.get_logger().error('Timeout waiting for point cloud')
-        #     return 'succeeded'
-        
+     
         cloud = self.point_cloud
         # self.node.destroy_subscription(self.point_cloud_subscription)
         self.node.get_logger().info('Received point cloud. Calling table plane extractor service.')

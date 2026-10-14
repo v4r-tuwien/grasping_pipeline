@@ -1,6 +1,6 @@
 #! /usr/bin/env python3
 
-
+import time
 import copy
 from math import pi
 import numpy as np
@@ -186,20 +186,28 @@ class ExecuteGraspServer(Node):
             self.get_logger().info(f"POSE FRAME: {approach_pose.header.frame_id}")
             self.get_logger().info(f"TARGET FRAME: {planning_frame}")
 
+            self.get_logger().warn("now calling whole_body_plan_and_go")
             #approach_pose = self.tf_wrapper.transform_pose("odom", approach_pose)
             plan_found = self.moveit_wrapper.whole_body_plan_and_go(approach_pose)
             if not plan_found:
                 self.get_logger().debug("Execute grasp: No plan found, Trying next grasp pose")
+                self.get_logger().warn("whole_body_plan_and_go failed")
                 continue
+            self.get_logger().warn("whole_body_plan_and_go is done")
+            # time.sleep(5) #!######################################################################################
             approach_pose.header.stamp = rclpy.time.Time().to_msg() # Update timestamp to avoid tf exceptions
             execution_succesful = self.moveit_wrapper.current_pose_close_to_target(approach_pose)
+            self.get_logger().warn(f"current_pose_close_to_target returned ? {execution_succesful}")
             if not execution_succesful:
                 self.get_logger().info("Execute grasp: Execution failed, Trying next grasp pose")
                 continue
 
+            # time.sleep(5)#!######################################################################################
+            self.get_logger().info("Execute grasp: move line")
             self.hsr_wrapper.move_eef_by_line((0, 0, 1), safety_distance)
             # removed rospy.sleep() can be replaced with time.sleep() if needed, but should not be necessary
 
+            # time.sleep(5) #!######################################################################################
             self.get_logger().info("Execute grasp: hsr grasp")
             self.hsr_wrapper.gripper_grasp_hsr(0.5)
             # removed rospy.sleep()
@@ -211,6 +219,7 @@ class ExecuteGraspServer(Node):
                 )
                 result.placement_surface_to_wrist = transform
                 touch_links = self.moveit_wrapper.get_link_names(group='gripper')
+                # self.get_logger().info(f"touch links are: [{touch_links}]") #! print one for verification
                 self.moveit_wrapper.attach_object(goal.grasp_object_name_moveit, touch_links=touch_links)
 
             result.top_grasp = is_top_grasp
