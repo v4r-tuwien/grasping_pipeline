@@ -308,7 +308,7 @@ def get_pose_estimator_sm(node):
         FindGrasppoint,
         'find_grasppoint',  
         create_goal_handler=create_goal_cb(FindGrasppoint, ['depth', 'class_names', 'object_poses']),
-        result_handler=['grasp_poses', 'grasp_object_bb', 'grasp_object_name'])
+        result_handler=create_result_handler(['grasp_poses', 'grasp_object_bb', 'grasp_object_name']))
 
     sm.add_state(
         'FIND_GRASP', 

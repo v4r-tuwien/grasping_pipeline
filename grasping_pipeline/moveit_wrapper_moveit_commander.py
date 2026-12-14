@@ -28,6 +28,8 @@
 # POSSIBILITY OF SUCH DAMAGE.
 
 import copy
+import time
+from tracemalloc import start
 from unittest import result
 import moveit_commander
 import xml.etree.ElementTree as ET
@@ -39,8 +41,22 @@ from rclpy.node import Node
 from geometry_msgs.msg import Pose, PoseStamped, Point, Quaternion
 import moveit_msgs
 import trajectory_msgs
-from moveit_msgs.msg import Constraints, OrientationConstraint
+from moveit_msgs.msg import Constraints, OrientationConstraint, JointConstraint
 from v4r_util.conversions import euler_to_quaternion
+import numpy as np
+from scipy.spatial.transform import Rotation as R
+
+from moveit_msgs.msg import DisplayTrajectory, RobotState
+from sensor_msgs.msg import JointState
+from moveit_msgs.msg import RobotTrajectory
+
+from moveit_msgs.msg import PlanningScene, LinkPadding
+from moveit_msgs.srv import ApplyPlanningScene
+
+import math
+import rclpy
+from moveit_msgs.msg import RobotState
+from sensor_msgs.msg import JointState
 
 
 class MoveitWrapper:
@@ -60,10 +76,13 @@ class MoveitWrapper:
         self.lib = {"tf": libtf}
         self.node = node
         urdf = self.node.get_parameter("robot_description").value
-
-
+        self.display_pub = self.node.create_publisher(DisplayTrajectory, '/display_planned_path', 10)
         self.whole_body, self.gripper, self.scene, self.robot = self.init_moveit(planning_time) 
-
+        
+        self.set_link_padding({l: 0.0 for l in [
+            'hand_palm_link', 'hand_l_distal_link', 'hand_r_distal_link',
+            'hand_l_spring_proximal_link', 'hand_r_spring_proximal_link',
+            'wrist_roll_link', 'wrist_flex_link']})
     
     def init_moveit(self, planning_time):
         '''
@@ -86,11 +105,16 @@ class MoveitWrapper:
             The robot commander
         '''
         # handle non default HSR topic name :)))))))
-        moveit_commander.roscpp_initialize( use_sim=self.node.get_parameter("use_sim_time").value)
+        # /joint_states lacks odom_x/y/t; /whole_body_moveit/joint_states (also used by
+        # move_group) merges them in. Explicit args also stop sys.argv's __node:= remap
+        # from renaming the commander's node.
+        moveit_commander.roscpp_initialize(
+            ["joint_states:=/whole_body_moveit/joint_states"],
+            use_sim=self.node.get_parameter("use_sim_time").value)
 
         # Moveit commander
         timeout_sec = 30.0
-        whole_body = moveit_commander.MoveGroupCommander("whole_body_weighted", wait_for_servers=timeout_sec)
+        whole_body = moveit_commander.MoveGroupCommander("whole_body", wait_for_servers=timeout_sec)
         #gripper = moveit_commander.MoveGroupCommander("gripper", wait_for_servers=timeout_sec)
         #arm = moveit_commander.MoveGroupCommander("arm", wait_for_servers=timeout_sec)
         gripper = None
@@ -111,6 +135,78 @@ class MoveitWrapper:
         
         return whole_body, gripper, scene, robot
 
+    def set_link_padding(self, padding_by_link):
+        """padding_by_link: {link_name: padding_m}. Overrides default_robot_padding per link."""
+        client = self.node.create_client(ApplyPlanningScene, '/apply_planning_scene')
+        client.wait_for_service(timeout_sec=5.0)
+        req = ApplyPlanningScene.Request()
+        req.scene = PlanningScene(is_diff=True)
+        req.scene.link_padding = [LinkPadding(link_name=l, padding=p) for l, p in padding_by_link.items()]
+        future = client.call_async(req)
+        rclpy.spin_until_future_complete(self.node, future, timeout_sec=5.0)
+        return future.result() is not None and future.result().success
+    
+    def move_eef_by_line(self, direction, distance, ref_frame="hand",
+                     eef_step=0.01, min_fraction=0.95, velocity_scaling=0.2,
+                     avoid_collisions=True):
+        """
+        Move the end effector in a straight line using MoveIt's Cartesian path.
+
+        direction: (x, y, z) vector. Interpreted in the hand frame if
+                ref_frame == "hand", otherwise in the planning frame.
+        distance:  metres to travel along the direction.
+        Returns the target Pose if the line was planned and executed, else None.
+        """
+        direction = np.asarray(direction, dtype=float)
+        norm = np.linalg.norm(direction)
+        if norm < 1e-9:
+            return None
+        direction /= norm
+
+        # Make sure no stale start state (e.g. from whole_body_plan) is used
+        self.whole_body.set_start_state_to_current_state()
+
+        # Current hand pose from TF (odom = pose reference frame). Not taken from
+        # whole_body.get_current_pose(): the commander's state monitor may lack odom_x/y/t
+        # and would then report the hand as if the base stood at the odom origin.
+        hand = PoseStamped()
+        hand.header.frame_id = "hand_palm_link"
+        hand.header.stamp = rclpy.time.Time().to_msg()
+        hand.pose.orientation.w = 1.0
+        current = self.lib["tf"].transform_pose(
+            self.whole_body.get_pose_reference_frame(), hand).pose
+
+        # Rotate a hand-frame direction into the planning frame
+        if ref_frame == "hand":
+            q = current.orientation
+            rot = R.from_quat([q.x, q.y, q.z, q.w])
+            direction = rot.apply(direction)
+
+        target = copy.deepcopy(current)
+        target.position.x += float(direction[0] * distance)
+        target.position.y += float(direction[1] * distance)
+        target.position.z += float(direction[2] * distance)
+
+        # The start state is implicit (current state). Only the end waypoint is needed.
+        plan, fraction = self.whole_body.compute_cartesian_path(
+            [target], eef_step, 0.0, avoid_collisions)  # jump_threshold=0.0 disables jump checking
+        self.node.get_logger().info(
+            f"Linear move: fraction={fraction:.2f}, avoid_collisions={avoid_collisions}")
+
+        if fraction < min_fraction:
+            self.node.get_logger().warn(
+                f"Linear move: only {fraction:.2f} of the path could be planned")
+            return None
+
+        # Cartesian paths come back without proper timing, so retime them
+        plan = self.whole_body.retime_trajectory(
+            self.robot.get_current_state(), plan,
+            velocity_scaling_factor=velocity_scaling,
+            acceleration_scaling_factor=velocity_scaling)
+
+        ok = self.whole_body.execute(plan, wait=True)
+        return target if ok else None
+    
     def set_whole_body_vel(self, vel=1.0):
         """
         Set the maximum speed of the whole_body.
@@ -156,29 +252,36 @@ class MoveitWrapper:
             True if the value is within the tolerance
         """
 
-        def _all_close(self, goal, actual, pos_tolerance, ori_tolerance):
-            if type(goal) is list:
-                for index in range(len(goal)):
-                    if index > 2:
-                        if abs(abs(actual[index]) - abs(goal[index])) > ori_tolerance:
-                            self.node.get_logger().error(f"ori: actual: {actual[index]}, goal: {goal[index]}")
-                            return False
-                    else:
-                        if abs(actual[index] - goal[index]) > pos_tolerance:
-                            self.node.get_logger().error(f"pos: actual: {actual[index]}, goal: {goal[index]}")
-                            return False
+        # Bring both poses into the same frame if both carry one
+        if isinstance(goal, PoseStamped) and isinstance(actual, PoseStamped) \
+                and goal.header.frame_id != actual.header.frame_id:
+            actual = self.lib["tf"].transform_pose(goal.header.frame_id, actual)
 
-            elif type(goal) is PoseStamped:
-                return self.all_close(goal.pose, actual, pos_tolerance, ori_tolerance)
+        def _to_list(p):
+            if isinstance(p, PoseStamped):
+                p = p.pose
+            if isinstance(p, Pose):
+                return pose_to_list(p)
+            return list(p)
 
-            elif type(goal) is Pose:
-                return self.all_close(pose_to_list(goal), pose_to_list(actual), pos_tolerance, ori_tolerance)
+        g = np.asarray(_to_list(goal), dtype=float)
+        a = np.asarray(_to_list(actual), dtype=float)
 
-            return True
+        # Position: euclidean distance
+        pos_err = float(np.linalg.norm(g[:3] - a[:3]))
 
-        self.node.get_logger().warn(f"ALL_CLOSE would return {_all_close(self, goal, actual, pos_tolerance, ori_tolerance)}")
-        return True
-    
+        # Orientation: rotation angle between the quaternions ([x, y, z, w]);
+        # abs(dot) because q and -q are the same rotation
+        qg = g[3:7] / np.linalg.norm(g[3:7])
+        qa = a[3:7] / np.linalg.norm(a[3:7])
+        ori_err = 2.0 * math.acos(min(1.0, abs(float(np.dot(qg, qa)))))
+
+        close = pos_err <= pos_tolerance and ori_err <= ori_tolerance
+        self.node.get_logger().debug(
+            f"all_close={close}: pos_err={pos_err:.3f} m (tol {pos_tolerance}), "
+            f"ori_err={ori_err:.3f} rad (tol {ori_tolerance})")
+        return close
+
     def current_pose_close_to_target(self, target_pose, pos_tolerance=0.04, ori_tolerance=0.17):
         '''
         Checks if the current pose is close to the target pose
@@ -197,9 +300,51 @@ class MoveitWrapper:
         bool
             True if the current pose is close to the target pose
         '''
-        current_pose = self.whole_body.get_current_pose().pose
-        return self.all_close(target_pose, current_pose, pos_tolerance, ori_tolerance)
-    
+        return self._wait_until_close(target_pose, pos_tolerance, ori_tolerance)
+
+    def _current_eef_pose_tf(self, frame=None, eef_link="hand_palm_link"):
+        '''
+        Current end effector pose from TF (latest available transform).
+
+        Not taken from whole_body.get_current_pose(): the commander's state monitor may lack
+        odom_x/y/t or lag behind (it waits max 1 s for a joint state newer than now() and
+        otherwise returns its last/identity state), which makes the pose look wrong.
+        '''
+        if not frame:
+            frame = self.whole_body.get_pose_reference_frame()
+        eef = PoseStamped()
+        eef.header.frame_id = eef_link
+        eef.header.stamp = rclpy.time.Time().to_msg()
+        eef.pose.orientation.w = 1.0
+        return self.lib["tf"].transform_pose(frame, eef)
+
+    def _wait_until_close(self, goal, pos_tolerance, ori_tolerance, timeout=2.0, period=0.1):
+        '''
+        Polls the TF eef pose until it is close to goal or timeout is reached.
+        Gives joint_states/TF time to catch up after a trajectory finished executing.
+
+        goal : geometry_msgs/Pose (planning frame) or geometry_msgs/PoseStamped
+        '''
+        if isinstance(goal, PoseStamped):
+            frame, goal_pose = goal.header.frame_id, goal.pose
+        else:
+            frame, goal_pose = None, goal
+
+        deadline = time.monotonic() + timeout
+        while True:
+            current = self._current_eef_pose_tf(frame).pose
+            if self.all_close(goal_pose, current, pos_tolerance, ori_tolerance):
+                return True
+            if time.monotonic() >= deadline:
+                g = np.array([goal_pose.position.x, goal_pose.position.y, goal_pose.position.z])
+                c = np.array([current.position.x, current.position.y, current.position.z])
+                self.node.get_logger().warn(
+                    f"Pose not close to target after {timeout:.1f} s: "
+                    f"pos_err={np.linalg.norm(g - c):.3f} m, goal={g.round(3).tolist()}, "
+                    f"current={c.round(3).tolist()} (frame {frame or self.whole_body.get_pose_reference_frame()})")
+                return False
+            time.sleep(period)
+
     def attach_object(self, object_name, touch_links=[]):
         '''
         Attaches an object to the robot eef
@@ -400,8 +545,7 @@ class MoveitWrapper:
         self.whole_body.clear_pose_targets()
         self.whole_body.clear_path_constraints()
 
-        current_pose = self.whole_body.get_current_pose().pose
-        return self.all_close(p, current_pose, pos_tolerance, ori_tolerance)
+        return self._wait_until_close(p, pos_tolerance, ori_tolerance)
 
     def whole_body_IK_cartesian_plan(self, waypoints, is_avoid_obstacle, eef_step, fraction_th):
         '''
@@ -497,11 +641,7 @@ class MoveitWrapper:
         self.whole_body.clear_pose_targets()
         self.whole_body.clear_path_constraints()
 
-        current_pose = self.whole_body.get_current_pose().pose
-        if self.all_close(p, current_pose, pos_tolerance, ori_tolerance):
-            return True
-        else:
-            return False
+        return self._wait_until_close(p, pos_tolerance, ori_tolerance)
         
         
     def whole_body_IK_cartesian_with_timeout(self, x, y, z, q, 
@@ -582,6 +722,122 @@ class MoveitWrapper:
 
         return False
     
+    def _extract_trajectory(self, result):
+        """Digs a RobotTrajectory out of whatever plan() returned."""
+        if isinstance(result, RobotTrajectory):
+            return result
+        if isinstance(result, (tuple, list)):
+            for item in result:
+                traj = self._extract_trajectory(item)
+                if traj is not None:
+                    return traj
+        return None
+
+    def _base_start_state(self):
+        t = self.lib["tf"].get_transform_between_frames("base_footprint", "odom", rclpy.time.Time())
+        q = t.transform.rotation
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        rs = RobotState()
+        rs.joint_state = JointState(
+            name=["odom_x", "odom_y", "odom_t"],
+            position=[t.transform.translation.x, t.transform.translation.y, yaw])
+        rs.is_diff = True
+        return rs
+
+    def _base_box_constraints(self, start_state, pose_target, margin):
+        """Joint constraints keeping odom_x/odom_y inside the box spanned by the current
+        base position and the target position, grown by `margin` on every side.
+
+        set_workspace() does not bound the planar odom joints (their URDF limits are
+        +-10 m), so without this OMPL samples base positions in a 20 x 20 m area and can
+        return large detours. MoveIt samples joint path constraints directly inside the
+        bounds (JointConstraintSampler), so this shrinks the search space instead of
+        rejecting samples and should not increase planning time.
+        """
+        start = dict(zip(start_state.joint_state.name, start_state.joint_state.position))
+        target = (pose_target.pose.position.x, pose_target.pose.position.y)
+        constraints = Constraints()
+        constraints.name = "base_box"
+        for joint, s, t in (("odom_x", start["odom_x"], target[0]),
+                            ("odom_y", start["odom_y"], target[1])):
+            lo, hi = min(s, t) - margin, max(s, t) + margin
+            jc = JointConstraint()
+            jc.joint_name = joint
+            jc.position = s  # tolerances are relative to position; the start must lie inside
+            jc.tolerance_below = s - lo
+            jc.tolerance_above = hi - s
+            jc.weight = 1.0
+            constraints.joint_constraints.append(jc)
+        return constraints
+
+    def whole_body_plan(self, pose_target, base_margin=1.0):
+        """Plans a whole body motion to pose_target (must be in the planning frame, odom).
+
+        base_margin : float or None
+            The base (odom_x/odom_y) may only move inside the box spanned by the current
+            base position and the target, grown by base_margin metres on every side. It
+            must exceed the arm's horizontal reach, otherwise no base pose can reach the
+            target. None disables the limit.
+        """
+        start_state = self._base_start_state()
+        self.whole_body.set_pose_target(pose_target)
+        self.whole_body.set_start_state(start_state)
+        if base_margin is not None:
+            if pose_target.header.frame_id.lstrip("/") != "odom":
+                self.node.get_logger().warn(
+                    f"whole_body_plan: target in '{pose_target.header.frame_id}', expected odom; "
+                    "base box limit skipped")
+            else:
+                self.whole_body.set_path_constraints(
+                    self._base_box_constraints(start_state, pose_target, base_margin))
+        try:
+            result = self.whole_body.plan()
+        finally:
+            self.whole_body.clear_pose_targets()
+            self.whole_body.clear_path_constraints()
+            # set_start_state() is sticky in MoveGroupInterface: it snapshots the whole robot
+            # state now and reuses it for every later plan()/compute_cartesian_path().
+            self.whole_body.set_start_state_to_current_state()
+
+        trajectory = self._extract_trajectory(result)
+        if trajectory is None or not trajectory.joint_trajectory.points:
+            return None   # planning failed or returned an empty plan
+        self._log_base_path(trajectory, result)
+        return trajectory
+
+    def _log_base_path(self, trajectory, result):
+        jt = trajectory.joint_trajectory
+        if "odom_x" not in jt.joint_names or "odom_y" not in jt.joint_names:
+            return
+        ix, iy = jt.joint_names.index("odom_x"), jt.joint_names.index("odom_y")
+        xy = np.array([[p.positions[ix], p.positions[iy]] for p in jt.points])
+        path = float(np.sum(np.linalg.norm(np.diff(xy, axis=0), axis=1)))
+        direct = float(np.linalg.norm(xy[-1] - xy[0]))
+        planning_time = result[2] if isinstance(result, (tuple, list)) and len(result) > 2 else float("nan")
+        self.node.get_logger().info(
+            f"whole_body_plan: planning {planning_time:.2f} s, base path {path:.2f} m "
+            f"(straight {direct:.2f} m), duration "
+            f"{jt.points[-1].time_from_start.sec + jt.points[-1].time_from_start.nanosec * 1e-9:.1f} s")
+
+    def show_plan(self, trajectory):
+        msg = DisplayTrajectory()
+        msg.model_id = "hsrb"
+        msg.trajectory.append(trajectory)
+
+        jt = trajectory.joint_trajectory
+        start = RobotState()
+        start.joint_state = JointState(
+            name=list(jt.joint_names),
+            position=list(jt.points[0].positions))
+        start.is_diff = True          # other joints are taken from RViz's current state
+        msg.trajectory_start = start
+
+        self.display_pub.publish(msg)
+
+    def execute_plan(self, trajectory):
+        return self.whole_body.execute(trajectory, wait=True)
+
+
     def get_objects(self, object_names = []):
         '''
         Returns the objects in the planning scene
@@ -737,9 +993,7 @@ class MoveitWrapper:
         reference_frame : str, optional
             The name of the reference frame to transform the eef pose to, by default "map"
         '''
-        eef_pose = self.whole_body.get_current_pose(end_effector_link=eef_link)
-        eef_pose = self.lib['tf'].transform_pose(reference_frame, eef_pose)
-        return eef_pose
+        return self._current_eef_pose_tf(reference_frame, eef_link)
     
     def clear_path_constraints(self):
         '''

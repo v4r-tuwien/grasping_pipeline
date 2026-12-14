@@ -79,8 +79,8 @@ class CollisionEnvironment(yasmin.State):
         floor = BoundingBox3D()
         floor.center.position.x = pos.x
         floor.center.position.y = pos.y
-        floor.center.position.z = -0.07
-        floor.center.orientation.w = ori.w
+        floor.center.position.z = -0.10   # was -0.07 → top surface now at -0.05, clear of padded base/wheels
+        floor.center.orientation.w = 1.0 # ori.w
 
         size = [15.0, 15.0, 0.1]
 

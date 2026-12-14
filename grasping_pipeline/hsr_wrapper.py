@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+
 from hsrb_interface import Robot, geometry
 
 class HSR_wrapper:
@@ -10,7 +12,7 @@ class HSR_wrapper:
         self.gripper = self.robot.try_get('gripper')
         self.tts = self.robot.try_get('default_tts')
         self.tts.language = self.tts.ENGLISH
-        
+
     def move_eef_by_line(self, direction, distance):
         '''
         Moves the end effector by the given distance in the given direction along a line.

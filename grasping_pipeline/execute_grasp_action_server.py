@@ -20,6 +20,11 @@ from geometry_msgs.msg import Pose, PoseStamped, Transform
 from visualization_msgs.msg import Marker
 from grasping_pipeline_msgs.action import ExecuteGrasp
 
+from std_msgs.msg import String
+
+import threading
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
 
 class ExecuteGraspServer(Node):
     '''
@@ -108,14 +113,32 @@ class ExecuteGraspServer(Node):
         self.get_logger().info("Execute grasp: Got Moveit")
         self.hsr_wrapper = HSR_wrapper()
         
+         # Separate groups so the confirmation subscriber can run while
+        # execute_callback is blocked waiting for it.
+        self.action_cb_group = MutuallyExclusiveCallbackGroup()
+        self.input_cb_group = MutuallyExclusiveCallbackGroup()
+
+        self.confirm_event = threading.Event()
+
         self._action_server = ActionServer(
             self,
             ExecuteGrasp,
             'execute_grasp',
-             execute_callback=self.execute_callback
+            execute_callback=self.execute_callback,
+            callback_group=self.action_cb_group,
         )
-        
+
+        self.subscription = self.create_subscription(
+            String, 'user_input', self.listener_callback, 1,
+            callback_group=self.input_cb_group,
+        )
+
         self.get_logger().info("Execute grasp: Init")
+
+    def listener_callback(self, msg):
+        if msg.data == 'c':
+            self.confirm_event.set()
+
 
     def execute_callback(self, goal_handle):
         '''
@@ -185,32 +208,65 @@ class ExecuteGraspServer(Node):
             approach_pose.header.stamp = rclpy.time.Time().to_msg() # Update timestamp to avoid tf exceptions
             self.get_logger().info(f"POSE FRAME: {approach_pose.header.frame_id}")
             self.get_logger().info(f"TARGET FRAME: {planning_frame}")
+            
 
             self.get_logger().warn("now calling whole_body_plan_and_go")
-            #approach_pose = self.tf_wrapper.transform_pose("odom", approach_pose)
-            plan_found = self.moveit_wrapper.whole_body_plan_and_go(approach_pose)
-            if not plan_found:
-                self.get_logger().debug("Execute grasp: No plan found, Trying next grasp pose")
-                self.get_logger().warn("whole_body_plan_and_go failed")
+            approach_pose = self.tf_wrapper.transform_pose("odom", approach_pose)
+            # plan_found = self.moveit_wrapper.whole_body_plan_and_go(approach_pose)
+            trajectory = self.moveit_wrapper.whole_body_plan(approach_pose, 1.4)
+            if trajectory is None:
+                self.get_logger().warn("whole_body_plan failed")
                 continue
+            self.moveit_wrapper.show_plan(trajectory)
+            jt = trajectory.joint_trajectory
+            for n in ("odom_x", "odom_y", "odom_t"):
+                if n in jt.joint_names:
+                    i = jt.joint_names.index(n)
+                    self.get_logger().warn(f"{n}: first={jt.points[0].positions[i]:.3f} last={jt.points[-1].positions[i]:.3f}")
+                else:
+                    self.get_logger().warn(f"{n} not in trajectory")
+
+              # Wait for user confirmation ('c' on /user_input)
+            self.confirm_event.clear()
+            self.get_logger().info("Plan shown. Publish 'c' on /user_input to execute.")
+            while not self.confirm_event.wait(timeout=0.5):
+                if not rclpy.ok() or goal_handle.is_cancel_requested:
+                    self.get_logger().warn("Aborted while waiting for confirmation")
+                    goal_handle.abort()
+                    return result
+
+            self.moveit_wrapper.execute_plan(trajectory)
+
+            # if not plan_found:
+            #     self.get_logger().debug("Execute grasp: No plan found, Trying next grasp pose")
+            #     self.get_logger().warn("whole_body_plan_and_go failed")
+            #     continue
             self.get_logger().warn("whole_body_plan_and_go is done")
             # time.sleep(5) #!######################################################################################
             approach_pose.header.stamp = rclpy.time.Time().to_msg() # Update timestamp to avoid tf exceptions
             execution_succesful = self.moveit_wrapper.current_pose_close_to_target(approach_pose)
+            
             self.get_logger().warn(f"current_pose_close_to_target returned ? {execution_succesful}")
             if not execution_succesful:
                 self.get_logger().info("Execute grasp: Execution failed, Trying next grasp pose")
                 continue
-
-            # time.sleep(5)#!######################################################################################
-            self.get_logger().info("Execute grasp: move line")
-            self.hsr_wrapper.move_eef_by_line((0, 0, 1), safety_distance)
+            
+            self.confirm_event.clear()
+            self.get_logger().info("Plan shown. Publish 'c' on /user_input to execute.")
+            while not self.confirm_event.wait(timeout=0.5):
+                if not rclpy.ok() or goal_handle.is_cancel_requested:
+                    self.get_logger().warn("Aborted while waiting for confirmation")
+                    goal_handle.abort()
+                    return result
+            if is_top_grasp:
+                self.moveit_wrapper.move_eef_by_line((0, 0, 1), safety_distance, avoid_collisions=False)
+            else:
+                self.moveit_wrapper.move_eef_by_line((0, 0, 1), safety_distance, avoid_collisions=True)
             # removed rospy.sleep() can be replaced with time.sleep() if needed, but should not be necessary
 
-            # time.sleep(5) #!######################################################################################
             self.get_logger().info("Execute grasp: hsr grasp")
             self.hsr_wrapper.gripper_grasp_hsr(0.5)
-            # removed rospy.sleep()
+
             if goal.grasp_object_name_moveit is not None and goal.grasp_object_name_moveit != "":
                 transform = self.get_transform_from_wrist_to_object_bottom_plane(
                     goal.grasp_object_name_moveit, 
@@ -223,10 +279,11 @@ class ExecuteGraspServer(Node):
                 self.moveit_wrapper.attach_object(goal.grasp_object_name_moveit, touch_links=touch_links)
 
             result.top_grasp = is_top_grasp
+
             # Move the object up to avoid collision with the table
             self.hsr_wrapper.move_eef_by_delta((0, 0, 0.05))
-
             self.hsr_wrapper.move_eef_by_line((0, 0, 1), -safety_distance)
+
 
             self.hsr_wrapper.gripper_grasp_hsr(0.5)
             if not self.hsr_wrapper.grasp_succesful():
@@ -245,6 +302,34 @@ class ExecuteGraspServer(Node):
         goal_handle.abort()
         return result
 
+    def measure_approach_error(self, grasp_pose, approach_vector, planning_frame):
+        '''
+        Measures where the hand is relative to the grasp pose along the approach axis.
+
+        Returns
+        -------
+        remaining : float
+            Signed distance (m) from the hand to the grasp pose along the approach direction.
+            Negative means the hand is already past the grasp pose.
+        lateral_err : float
+            Distance (m) of the hand from the approach axis.
+        '''
+        hand = PoseStamped()
+        hand.header.frame_id = 'hand_palm_link'
+        hand.header.stamp = rclpy.time.Time().to_msg()
+        hand_in_planning = self.tf_wrapper.transform_pose(planning_frame, hand)
+
+        cur = np.array([hand_in_planning.pose.position.x,
+                        hand_in_planning.pose.position.y,
+                        hand_in_planning.pose.position.z])
+        target = np.array([grasp_pose.pose.position.x,
+                        grasp_pose.pose.position.y,
+                        grasp_pose.pose.position.z])
+
+        forward = -np.array(approach_vector)  # unit vector pointing at the object
+        remaining = float(np.dot(target - cur, forward))
+        lateral_err = float(np.linalg.norm((target - cur) - remaining * forward))
+        return remaining, lateral_err
     def get_transform_from_wrist_to_object_bottom_plane(self, grasp_object_name_moveit, table_plane_equation, planning_frame):
         '''
         Compute the transformation from the wrist frame to the object's bottom surface frame.
@@ -394,9 +479,13 @@ def qv_mult(q, v):
 def main():
     rclpy.init()
     node = ExecuteGraspServer()
-    rclpy.spin(node)
-    node.destroy_node()
-    rclpy.shutdown()
+    executor = MultiThreadedExecutor()
+    executor.add_node(node)
+    try:
+        executor.spin()
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
 
 if __name__ == '__main__':
     main()

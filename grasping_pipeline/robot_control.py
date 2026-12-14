@@ -20,7 +20,7 @@ from action_msgs.msg import GoalStatus
 from grasping_pipeline_msgs.msg import BoundingBox3DStamped
 
 
-def go_to_pose(node: rclpy.Node, x: float, y: float, phi: float, timeout: float = 30.0, frame_id: str = 'map', move_client: ActionClient = None) -> bool:
+def go_to_pose(node: rclpy.node, x: float, y: float, phi: float, timeout: float = 30.0, frame_id: str = 'map', move_client: ActionClient = None) -> bool:
     """Send navigation goal to /move_base/move action server and wait with timeout.
 
     Args:
@@ -37,7 +37,7 @@ def go_to_pose(node: rclpy.Node, x: float, y: float, phi: float, timeout: float 
         move_client = ActionClient(node, NavigateToPose, '/move_base/move')
 
     node.get_logger().info("Waiting for /move_base/move action server (up to 5.0s)...")
-    if not node.move_client.wait_for_server(timeout_sec=5.0):
+    if not move_client.wait_for_server(timeout_sec=5.0):
         node.get_logger().error("/move_base/move action server is not available.")
         return False
 
@@ -102,7 +102,7 @@ def go_to_pose(node: rclpy.Node, x: float, y: float, phi: float, timeout: float 
     return False
 
 
-def go_to_relative_pose(node: rclpy.Node, x: float, y: float, phi: float, timeout: float = 30.0, move_client: ActionClient = None) -> bool:
+def go_to_relative_pose(node: rclpy.node, x: float, y: float, phi: float, timeout: float = 30.0, move_client: ActionClient = None) -> bool:
     """Send relative navigation goal to /move_base/move action server and wait with timeout.
 
     Args:
@@ -210,7 +210,7 @@ class GoBack(yasmin.State):
         self.node = node
         # Robot initialization
         self.robot = Robot(node)
-        self.move_client = ActionClient(self, NavigateToPose, '/move_base/move')
+        self.move_client = ActionClient(node, NavigateToPose, '/move_base/move')
         # self.base = self.robot.try_get('omni_base')
         self.distance = distance
 
@@ -285,7 +285,7 @@ class GoToWaypoint(yasmin.State):
         '''
         super().__init__(['succeeded', 'aborted'])
         self.node = node
-        self.move_client = ActionClient(self, NavigateToPose, '/move_base/move')
+        self.move_client = ActionClient(node, NavigateToPose, '/move_base/move')
         node.get_logger().info("got move action server...")
         self.robot = Robot(node)
         node.get_logger().info("got robot...")
@@ -375,7 +375,7 @@ class GoToAndLookAtPlacementArea(yasmin.State):
     def __init__(self, node):
         super().__init__(['succeeded', 'aborted'])
         self.node = node
-        self.move_client = ActionClient(self, NavigateToPose, '/move_base/move')
+        self.move_client = ActionClient(node, NavigateToPose, '/move_base/move')
         self.robot = Robot(node)
         self.whole_body = self.robot.try_get('whole_body')
         # self.omni_base = self.robot.try_get('omni_base')
