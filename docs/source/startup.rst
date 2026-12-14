@@ -44,6 +44,16 @@ After you are connected to the robot, you can start the startup procedure by run
 The robot should start to move its head until it detects the marker which is placed on the wall. 
 After it detects the marker, it should update its pose relative to the map.
 
+.. warning::
+   Currently, the robot can only drive to the table if the safety velocity limiter is disabled.
+   Run the following command **inside** a ROS2 container, either the one on the robot or the remote one (``dev@hsr2``), before driving to the table:
+
+   .. code-block:: console
+
+       $ ros2 service call /safety_velocity_limiter/stop std_srvs/srv/Empty
+
+   This turns off a safety feature. Watch the robot while it drives.
+
 Afterwards you can let the robot drive to the table by running the following command (while still being connected to the robot via ssh):
 
 .. code-block:: console
