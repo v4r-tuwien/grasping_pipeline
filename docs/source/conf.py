@@ -41,7 +41,7 @@ autodoc_mock_imports = ['hsrb_interface', 'rospy','rclpy', 'tf2_ros', 'tf_transf
                     'message_filters', 'std_msgs', 'robot_llm', 'object_detector_msgs', 'PyKDL', 'tmc_geometric_shapes_msgs',
                     'tf_conversions', 'tmc_placement_area_detector', 'robokudo_msgs', 'cv_bridge', 'actionlib_msgs', 'cv2', 'matplotlib', 'open3d_ros_helper',
                     'transforms3d', 'scipy', 'grasping_pipeline', 'smach', 'smach_ros', 'ament_index_python', 'nav2_msgs', 
-                    'tmc_manipulation_msgs', 'sensor_msgs_py']
+                    'tmc_manipulation_msgs', 'sensor_msgs_py', 'action_msgs']
 
 # Add any paths that contain templates here, relative to this directory.
 templates_path = ['_templates']
